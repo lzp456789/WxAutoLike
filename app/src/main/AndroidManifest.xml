@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.dsh.wxautolike"
-    android:versionCode="5"
-    android:versionName="1.4.0">
+    android:versionCode="7"
+    android:versionName="1.6.0-timeline">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <application
         android:allowBackup="false"
         android:hasCode="true"
         android:label="@string/app_name">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="进入朋友圈新发布内容自动点赞（不处理旧朋友圈）" />
+        <meta-data android:name="xposeddescription" android:value="后台时间线刷新测试版：主动拉取新发朋友圈并自动点赞" />
         <meta-data android:name="xposedminversion" android:value="102" />
     </application>
 </manifest>

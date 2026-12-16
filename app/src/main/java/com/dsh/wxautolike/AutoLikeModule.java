@@ -20,7 +20,8 @@ import io.github.libxposed.api.XposedModuleInterface;
 /**
  * LSPosed 微信朋友圈「新发动态」自动点赞（libxposed API 102，适配微信 8.0.65）。
  *
- * 微信进程在后台运行时，每 55 秒触发一次官方 SnsSync/时间线刷新，主动发现刚发布的朋友圈；每天 01:00–07:00 暂停；
+ * 微信进程在后台运行时，每 55 秒触发一次官方时间线刷新（h3，NetSceneSnsTimeLine），
+ * 把新发布的朋友圈内容拉取并写入 SnsInfo 表；每天 01:00–07:00 暂停；
  * 同时只监听 SnsInfo 表的新写入（模块启动后发布、允许 60 秒时钟误差），
  * 新帖入库后调用微信自带点赞接口（d6.n）。旧朋友圈不会被处理。
  * 无界面、无开关，LSPosed 中勾选并重启微信即生效。
@@ -77,6 +78,7 @@ public final class AutoLikeModule extends XposedModule {
             int n = 0;
             n += hookDatabase("com.tencent.wcdb.database.SQLiteDatabase");
             n += hookDatabase("com.tencent.wcdb.compat.SQLiteDatabase");
+            hookTimelineResponse();
             startBackgroundPolling();
             log(Log.INFO, TAG, "installed db hooks=" + n + ", pid=" + android.os.Process.myPid());
         } catch (Throwable t) {
@@ -161,47 +163,118 @@ public final class AutoLikeModule extends XposedModule {
         }
     }
 
+    /**
+     * 后台主动拉取朋友圈时间线：走微信打开朋友圈时同一条时间线请求（h3，NetSceneSnsTimeLine）。
+     * 之前使用的 NetSceneSnsSync（c3）只同步"有没有新动态"状态，不会把新帖内容写入 SnsInfo，
+     * 所以必须改为时间线刷新，才能在微信后台真正把新帖内容拉到本地数据库。
+     */
     private void refreshMoments() {
         if (isQuietHours()) return;
         long now = System.currentTimeMillis();
         if (now - lastRefreshAt < POLL_INTERVAL_MS - 2000L) return;
         lastRefreshAt = now;
-
-        boolean synced = false;
         try {
-            // 优先走官方增量同步场景 NetSceneSnsSync(0x100)，比整条时间线刷新轻量
-            Class<?> synCls = Class.forName("com.tencent.mm.plugin.sns.model.c3", false, cl);
-            java.lang.reflect.Constructor<?> ctor = synCls.getDeclaredConstructor(int.class);
-            ctor.setAccessible(true);
-            Object syncScene = ctor.newInstance(Integer.valueOf(256));
-            Object dispatcher = getDispatcher();
-            if (dispatcher == null) throw new IllegalStateException("dispatcher unavailable");
-            Method g = dispatcher.getClass().getDeclaredMethod("g",
-                    Class.forName("com.tencent.mm.modelbase.n1", false, cl));
-            g.setAccessible(true);
-            g.invoke(dispatcher, syncScene);
-            synced = true;
-            log(Log.INFO, TAG, "poll: SnsSync triggered");
+            if (triggerTimelineViaService()) return;
         } catch (Throwable t) {
-            log(Log.WARN, TAG, "poll: SnsSync trigger failed: " + t);
+            log(Log.WARN, TAG, "timeline: d6.e failed: " + t);
         }
+        try {
+            triggerTimelineDirect();
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "timeline: direct h3 failed: " + t);
+        }
+    }
 
-        if (!synced) {
-            try {
-                // SnsSync 发不出去时用官方时间线刷新入口兜底：d6.e(1, "", false, false, 0)
-                Class<?> l4 = Class.forName("com.tencent.mm.plugin.sns.model.l4", false, cl);
-                Method uc = l4.getDeclaredMethod("uc");
-                uc.setAccessible(true);
-                Object d6 = uc.invoke(null);
-                if (d6 == null) throw new IllegalStateException("d6 service unavailable");
-                Method e = d6.getClass().getDeclaredMethod("e",
-                        int.class, String.class, boolean.class, boolean.class, int.class);
-                e.setAccessible(true);
-                e.invoke(d6, Integer.valueOf(1), "", Boolean.FALSE, Boolean.FALSE, Integer.valueOf(0));
-                log(Log.INFO, TAG, "poll: timeline refresh triggered");
-            } catch (Throwable t) {
-                log(Log.WARN, TAG, "poll: timeline refresh trigger failed: " + t);
+    /** 调用官方时间线刷新入口 d6.e(1, "", false, false, 0)。注意它开头有 llz0.o1.f 开关。 */
+    private boolean triggerTimelineViaService() throws Throwable {
+        boolean guarded = false;
+        try {
+            Class<?> o1 = Class.forName("llz0.o1", false, cl);
+            Field f = o1.getDeclaredField("f");
+            f.setAccessible(true);
+            guarded = f.getBoolean(null);
+        } catch (Throwable ignored) {
+        }
+        if (guarded) {
+            log(Log.INFO, TAG, "timeline: d6.e guarded by llz0.o1.f=true, use direct h3");
+            return false;
+        }
+        Class<?> l4 = Class.forName("com.tencent.mm.plugin.sns.model.l4", false, cl);
+        Method uc = l4.getDeclaredMethod("uc");
+        uc.setAccessible(true);
+        Object d6 = uc.invoke(null);
+        if (d6 == null) return false;
+        Method e = d6.getClass().getDeclaredMethod("e",
+                int.class, String.class, boolean.class, boolean.class, int.class);
+        e.setAccessible(true);
+        e.invoke(d6, Integer.valueOf(1), "", Boolean.FALSE, Boolean.FALSE, Integer.valueOf(0));
+        log(Log.INFO, TAG, "timeline: d6.e invoked");
+        return true;
+    }
+
+    /** 直接用 h3(0,0,0) 时间线场景，复刻 d6.e 的流程，绕过 d6.e 可能存在的开关。 */
+    private void triggerTimelineDirect() throws Throwable {
+        Class<?> h3 = Class.forName("com.tencent.mm.plugin.sns.model.h3", false, cl);
+        Method kMethod = h3.getDeclaredMethod("K", String.class);
+        kMethod.setAccessible(true);
+        Object locked = kMethod.invoke(null, "@__weixintimtline");
+        if (!(locked instanceof Boolean) || !((Boolean) locked).booleanValue()) {
+            log(Log.INFO, TAG, "timeline: h3 request already in flight, skip");
+            return;
+        }
+        try {
+            Class<?> l4 = Class.forName("com.tencent.mm.plugin.sns.model.l4", false, cl);
+            Method ncMethod = l4.getDeclaredMethod("Nc");
+            ncMethod.setAccessible(true);
+            Object b7 = ncMethod.invoke(null);
+            if (b7 != null) {
+                Field q = b7.getClass().getDeclaredField("q");
+                q.setAccessible(true);
+                q.setInt(b7, 2);
             }
+        } catch (Throwable ignored) {
+        }
+        java.lang.reflect.Constructor<?> ctor = h3.getDeclaredConstructor(long.class, long.class, int.class);
+        ctor.setAccessible(true);
+        Object scene = ctor.newInstance(Long.valueOf(0L), Long.valueOf(0L), Integer.valueOf(0));
+        Object dispatcher = getDispatcher();
+        if (dispatcher == null) throw new IllegalStateException("dispatcher unavailable");
+        Method g = dispatcher.getClass().getDeclaredMethod("g",
+                Class.forName("com.tencent.mm.modelbase.n1", false, cl));
+        g.setAccessible(true);
+        Object ret = g.invoke(dispatcher, scene);
+        log(Log.INFO, TAG, "timeline: h3 sent ret=" + ret);
+    }
+
+    /** 记录时间线请求的返回码，用于验证后台拉取是否真的成功。 */
+    private void hookTimelineResponse() {
+        try {
+            Class<?> h3 = Class.forName("com.tencent.mm.plugin.sns.model.h3", false, cl);
+            Method t = null;
+            for (Method m : h3.getDeclaredMethods()) {
+                if ("onGYNetEnd".equals(m.getName()) && m.getParameterTypes().length == 6) {
+                    t = m;
+                    break;
+                }
+            }
+            if (t == null) {
+                log(Log.WARN, TAG, "timeline: h3.onGYNetEnd not found");
+                return;
+            }
+            hook(t).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object result = chain.proceed();
+                    try {
+                        log(Log.INFO, TAG, "timeline: h3 response errType=" + chain.getArg(0)
+                                + " errCode=" + chain.getArg(1) + " msg=" + chain.getArg(2));
+                    } catch (Throwable ignored) {
+                    }
+                    return result;
+                }
+            });
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "timeline: response hook failed: " + t);
         }
     }
 
