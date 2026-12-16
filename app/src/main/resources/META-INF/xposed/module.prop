@@ -1,0 +1,5 @@
+minApiVersion=102
+targetApiVersion=102
+staticScope=true
+autoHotReload=false
+description=仅主进程后台定时同步，01:00-07:00 暂停，自动点赞新发朋友圈
